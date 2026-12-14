@@ -1,5 +1,6 @@
 import json
 import sys
+from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
 
@@ -16,11 +17,14 @@ from scripts.monthly_scrape import (
     advance_done_through,
     exit_code,
     extend_year,
+    first_existing_ahead,
     group_by_prefix,
     health_check,
     load_state,
+    mark_month,
     save_state,
     select_revisions,
+    stalled,
     years_to_extend,
 )
 from src.doc_scraper.orchestrator import RunStats
@@ -64,10 +68,31 @@ def test_state_round_trip(tmp_path):
     state = {2026: YearState(11, 2001, 1500)}
     save_state(path, state)
     assert load_state(path, tmp_path / "missing.json") == state
+    # A state file written before the month fields existed keeps its shape.
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "2026": {"low": 11, "high": 2001, "done_through": 1500}
+    }
+
+
+def test_state_round_trip_with_month_fields(tmp_path):
+    path = tmp_path / "state.json"
+    state = {2026: YearState(11, 2001, 1500, month="2026-12", month_start_high=1801)}
+    save_state(path, state)
+    assert load_state(path, tmp_path / "missing.json") == state
 
 
 def test_years_to_extend_are_previous_and_current():
     assert years_to_extend(date(2026, 11, 1)) == [2025, 2026]
+    assert years_to_extend(date(2026, 11, 1), (2020, 2021, 2026)) == [2025, 2026]
+
+
+def test_all_years_adds_every_known_year():
+    assert years_to_extend(date(2026, 11, 1), (2021, 2020, 2026), all_years=True) == [
+        2020,
+        2021,
+        2025,
+        2026,
+    ]
 
 
 def test_extend_known_year_only_grows_high():
@@ -83,6 +108,106 @@ def test_extend_known_year_without_new_ids_keeps_range():
         extend_year(_dense(31, 2001), current, max_tail=10_000, gap_tolerance=2)
         == current
     )
+
+
+def _blocks(*blocks):
+    def probe(tail):
+        return tail % 10 == 1 and any(low <= tail <= high for low, high in blocks)
+
+    return probe
+
+
+def test_extend_known_year_jumps_a_run_of_missing_ids():
+    # 2011..2091 are missing: more than gap_tolerance in a row, but not the end.
+    current = YearState(low=31, high=2001, done_through=2001)
+    assert extend_year(
+        _blocks((31, 2001), (2101, 3051)), current, max_tail=10_000, gap_tolerance=2
+    ) == YearState(31, 3051, 2001)
+
+
+def test_extend_known_year_jumps_several_runs_of_missing_ids():
+    current = YearState(low=31, high=2001, done_through=2001)
+    probe = _blocks((31, 2001), (2101, 2501), (2601, 3051))
+    assert extend_year(
+        probe, current, max_tail=10_000, gap_tolerance=2
+    ) == YearState(31, 3051, 2001)
+
+
+def test_extend_does_not_look_past_the_lookahead():
+    current = YearState(low=31, high=2001, done_through=2001)
+    probe = _blocks((31, 2001), (9001, 9501))
+    assert (
+        extend_year(probe, current, max_tail=20_000, gap_tolerance=2, lookahead=1_000)
+        == current
+    )
+
+
+def test_new_year_with_a_run_of_missing_ids_is_discovered_whole():
+    assert extend_year(
+        _blocks((101, 2001), (2101, 5001)), None, max_tail=10_000, gap_tolerance=2
+    ) == YearState(101, 5001, 100)
+
+
+def test_lookahead_probes_few_windows_above_high():
+    probed = []
+
+    def probe(tail):
+        probed.append(tail)
+        return False
+
+    assert (
+        first_existing_ahead(
+            probe, 224051, lookahead=50_000, gap_tolerance=5, max_tail=1_000_000
+        )
+        is None
+    )
+    assert probed[:6] == [224121, 224131, 224141, 224151, 224161, 224171]
+    assert len(probed) == 60
+    assert all(tail % 10 == 1 for tail in probed)
+    assert max(probed) <= 224051 + 50_000
+
+
+def test_lookahead_stops_at_max_tail():
+    assert (
+        first_existing_ahead(
+            lambda tail: tail > 1_000, 901, lookahead=50_000, gap_tolerance=2, max_tail=1_000
+        )
+        is None
+    )
+
+
+def test_ambiguous_probe_while_looking_ahead_keeps_known_range():
+    current = YearState(low=31, high=2001, done_through=2001)
+
+    def flaky(tail):
+        if tail > 2031:  # past the window find_range checks right above high
+            return None
+        return 31 <= tail <= 2001 and tail % 10 == 1
+
+    assert extend_year(flaky, current, max_tail=1_000_000, gap_tolerance=2) == current
+
+
+def test_month_start_high_is_kept_for_the_whole_month():
+    known = YearState(11, 2001, 2001)
+    first = mark_month(known, known, "2026-12")
+    assert first == YearState(11, 2001, 2001, "2026-12", 2001)
+    assert stalled(first)
+    # A later run of the same month extends the range: the mark does not move.
+    later = mark_month(replace(first, high=2501), first, "2026-12")
+    assert later.month_start_high == 2001
+    assert not stalled(later)
+    # Next month starts from the high the month before reached.
+    january = mark_month(later, later, "2027-01")
+    assert january.month_start_high == 2501
+    assert stalled(january)
+
+
+def test_year_discovered_this_month_is_not_stalled():
+    found = mark_month(YearState(11, 501, 10), None, "2027-01")
+    assert found.month_start_high is None
+    assert not stalled(found)
+    # Still not stalled in the next run of the month, with nothing new above.
+    assert not stalled(mark_month(found, found, "2027-01"))
 
 
 def test_new_year_is_discovered_and_nothing_done():

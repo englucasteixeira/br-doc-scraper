@@ -10,8 +10,22 @@ name: monthly
 # scrape_state.json travel as one encrypted bundle in a private Supabase bucket.
 #   pipeline/scrape.tar.gz.enc   raw/*.xlsx + scrape_state.json, AES-256 (openssl)
 #   pipeline/scrape-status.json  plain: {"month", "started", "exit_code", "finished_at"}
+#
+# Manual runs: `force` scrapes again a month that is already complete (new IDs found by
+# a fixed range search, for instance); `all_years` also re-checks the end of every known
+# year in that run. Afterwards, republish the month in renovacao-avcb-crm
+# (monthly-update, input "republicar").
 on:
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Scrape again even if this month's scrape is already complete"
+        type: boolean
+        default: false
+      all_years:
+        description: "Re-check the end of every known year, not only the last two (one-off)"
+        type: boolean
+        default: false
 
 concurrency:
   group: monthly-scrape
@@ -88,6 +102,8 @@ jobs:
 
       - name: Download data and decide
         id: plan
+        env:
+          FORCE: ${{ inputs.force }}
         run: |
           source "$RUNNER_TEMP/storage.sh"
           month=$(TZ=America/Sao_Paulo date +%Y-%m)
@@ -98,7 +114,11 @@ jobs:
             if [ "$(jq -r .month status.json)" = "$month" ]; then
               started=$(jq -r .started status.json)
               case "$(jq -r .exit_code status.json)" in
-                0|3) echo "Scrape for $month is already complete."; echo "run=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
+                0|3)
+                  if [ "$FORCE" != "true" ]; then
+                    echo "Scrape for $month is already complete."; echo "run=false" >> "$GITHUB_OUTPUT"; exit 0
+                  fi
+                  echo "Scrape for $month is complete; scraping again (force)." ;;
               esac
             fi
           fi
@@ -132,11 +152,13 @@ jobs:
         if: steps.plan.outputs.run == 'true'
         env:
           PYTHONUNBUFFERED: "1"
+          ALL_YEARS: ${{ inputs.all_years && '--extend-all-years' || '' }}
         run: |
           set +e
           python scripts/monthly_scrape.py \
             --output-dir work/raw --state work/scrape_state.json \
-            --today "${{ steps.plan.outputs.started }}" --time-budget "$TIME_BUDGET"
+            --today "${{ steps.plan.outputs.started }}" --time-budget "$TIME_BUDGET" \
+            $ALL_YEARS
           echo "code=$?" >> "$GITHUB_OUTPUT"
 
       - name: Upload data and status

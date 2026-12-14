@@ -4,7 +4,8 @@ re-check of known documents that are about to expire.
 Steps:
 1. Health check: query one known ID; abort with exit 4 if the portal does not answer.
 2. For the current and previous year, extend the known range upwards with
-   `find_range` (a year with no known range gets a full discovery).
+   `find_range` (a year with no known range gets a full discovery), then look
+   further ahead (--lookahead) so a run of missing IDs is not taken for the end.
 3. Scrape `done_through + 1 .. high` of each year into doc_data_{year}.xlsx
    (resume-safe). `done_through` only advances up to the first failed ID, so a
    failed slice is retried next month.
@@ -14,7 +15,8 @@ Steps:
 
 State (--state, JSON): {"2026": {"low": 11, "high": 215031, "done_through": 215031}}.
 A missing state file is seeded from --ranges with done_through = high (years
-already fully scraped).
+already fully scraped). `month` and `month_start_high` record the `high` a year had
+when the month's first run started, to warn when the current year did not grow.
 
 Exit codes: 0 complete; 3 partial (some IDs exhausted their attempts, retried
 next month); 2 configuration error; 4 portal unreachable or nothing answered;
@@ -30,6 +32,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 import tempfile
 import time
@@ -64,7 +67,12 @@ from config import (
     StorageConfig,
     validate_configs,
 )
-from scripts.find_year_ranges import ProbeFn, _make_real_probe, find_range
+from scripts.find_year_ranges import (
+    ProbeFn,
+    _make_real_probe,
+    _next_tail,
+    find_range,
+)
 from src.doc_scraper.browser import BrowserManager
 from src.doc_scraper.captcha import CaptchaSolver
 from src.doc_scraper.orchestrator import DocScraper, RunStats
@@ -86,9 +94,16 @@ class YearState:
     low: int
     high: int
     done_through: int
+    # `high` when the first run of `month` (YYYY-MM) started; None before any extension.
+    month: Optional[str] = None
+    month_start_high: Optional[int] = None
 
     def to_json(self) -> dict:
-        return {"low": self.low, "high": self.high, "done_through": self.done_through}
+        data = {"low": self.low, "high": self.high, "done_through": self.done_through}
+        if self.month is not None:
+            data["month"] = self.month
+            data["month_start_high"] = self.month_start_high
+        return data
 
 
 def load_state(state_path: Path, ranges_path: Path) -> dict[int, YearState]:
@@ -113,9 +128,17 @@ def save_state(state_path: Path, state: dict[int, YearState]) -> None:
     tmp.replace(state_path)
 
 
-def years_to_extend(today: date) -> list[int]:
-    """New IDs only appear in the current year, and in the previous one around January."""
-    return [today.year - 1, today.year]
+def years_to_extend(
+    today: date, known: tuple[int, ...] = (), *, all_years: bool = False
+) -> list[int]:
+    """New IDs only appear in the current year, and in the previous one around January.
+
+    `all_years` also re-checks the end of every known year: a one-off for ranges found
+    before the search looked ahead, which may have stopped at a run of missing IDs."""
+    years = {today.year - 1, today.year}
+    if all_years:
+        years.update(known)
+    return sorted(years)
 
 
 class AmbiguousProbe(Exception):
@@ -128,6 +151,7 @@ def extend_year(
     *,
     max_tail: int = 1_000_000,
     gap_tolerance: int = 5,
+    lookahead: int = 50_000,
 ) -> Optional[YearState]:
     """Grow a known range upwards, or discover a new year from scratch.
 
@@ -143,29 +167,85 @@ def extend_year(
 
     try:
         return _extend_year(
-            strict, current, max_tail=max_tail, gap_tolerance=gap_tolerance
+            strict,
+            current,
+            max_tail=max_tail,
+            gap_tolerance=gap_tolerance,
+            lookahead=lookahead,
         )
     except AmbiguousProbe as exc:
         logger.warning("Ambiguous probe at tail %s; range kept as it was.", exc)
         return current
 
 
+def first_existing_ahead(
+    probe: ProbeFn, high: int, *, lookahead: int, gap_tolerance: int, max_tail: int
+) -> Optional[int]:
+    """First existing tail in windows spaced further and further above `high`, or None.
+
+    `find_range` takes gap_tolerance + 1 missing IDs in a row for the end of the range,
+    but about half of the IDs inside a year do not exist, so runs that long are common
+    in the middle of it. Each window is gap_tolerance + 1 IDs wide and the distance
+    doubles up to `lookahead`: about 60 queries for the defaults.
+    """
+    window = gap_tolerance + 1
+    offset = 10 * (window + 1)  # find_range already saw the window right above high
+    while offset <= lookahead:
+        start = _next_tail(high + offset)
+        for tail in range(start, start + 10 * window, 10):
+            if tail > max_tail:
+                return None
+            if probe(tail):
+                return tail
+        offset *= 2
+    return None
+
+
 def _extend_year(
-    probe: ProbeFn, current: Optional[YearState], *, max_tail: int, gap_tolerance: int
+    probe: ProbeFn,
+    current: Optional[YearState],
+    *,
+    max_tail: int,
+    gap_tolerance: int,
+    lookahead: int,
 ) -> Optional[YearState]:
+    search = dict(max_tail=max_tail, gap_tolerance=gap_tolerance)
     if current is None:
-        found = find_range(
-            probe, max_tail=max_tail, gap_tolerance=gap_tolerance, start_tail=11
-        )
+        found = find_range(probe, start_tail=11, **search)
         if found is None:
             return None
         low, high = found
-        return YearState(low=low, high=high, done_through=low - 1)
-    found = find_range(
-        probe, max_tail=max_tail, gap_tolerance=gap_tolerance, start_tail=current.high
-    )
-    high = max(current.high, found[1]) if found is not None else current.high
-    return replace(current, high=high)
+        year = YearState(low=low, high=high, done_through=low - 1)
+    else:
+        found = find_range(probe, start_tail=current.high, **search)
+        high = max(current.high, found[1]) if found is not None else current.high
+        year = replace(current, high=high)
+    # A run of missing IDs is not the end while something exists further up.
+    while True:
+        ahead = first_existing_ahead(probe, year.high, lookahead=lookahead, **search)
+        if ahead is None:
+            return year
+        found = find_range(probe, start_tail=ahead, **search)
+        year = replace(year, high=max(ahead, found[1]) if found is not None else ahead)
+
+
+def mark_month(year: YearState, previous: Optional[YearState], month: str) -> YearState:
+    """Keep, for the whole month, the `high` the year had before its first run."""
+    if previous is not None and previous.month == month:
+        return replace(year, month=month, month_start_high=previous.month_start_high)
+    start_high = previous.high if previous is not None else None
+    return replace(year, month=month, month_start_high=start_high)
+
+
+def stalled(year: YearState) -> bool:
+    """True when the year was already known and gained no ID above `high` this month."""
+    return year.month_start_high is not None and year.high <= year.month_start_high
+
+
+def warn(message: str) -> None:
+    logger.warning("%s", message)
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::warning::{message}", flush=True)
 
 
 def advance_done_through(year: YearState, stats: RunStats, prefix: str) -> YearState:
@@ -290,6 +370,19 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--max-tail", type=int, default=1_000_000)
     parser.add_argument("--gap-tolerance", type=int, default=5)
     parser.add_argument(
+        "--lookahead",
+        type=int,
+        default=50_000,
+        help="How far above the known range to look for IDs before taking a run of "
+        "missing ones for its end (in ID units; 10 per document).",
+    )
+    parser.add_argument(
+        "--extend-all-years",
+        action="store_true",
+        help="Also re-check the end of every year in --state, not only the current "
+        "and the previous one (one-off; about 70 queries per year).",
+    )
+    parser.add_argument(
         "--skip-extend",
         action="store_true",
         help="Keep the ranges in --state as they are (rehearsals, or redoing a month).",
@@ -356,16 +449,28 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "Portal did not answer the health check; nothing was scraped."
                 )
                 return EXIT_UNREACHABLE
-            for year in [] if args.skip_extend else years_to_extend(today):
+            extend = years_to_extend(
+                today, tuple(state), all_years=args.extend_all_years
+            )
+            for year in [] if args.skip_extend else extend:
+                previous = state.get(year)
                 extended = extend_year(
                     probe_for(f"PRJ{year}"),
-                    state.get(year),
+                    previous,
                     max_tail=args.max_tail,
                     gap_tolerance=args.gap_tolerance,
+                    lookahead=args.lookahead,
                 )
                 if extended is None:
                     logger.info("Year %d: no IDs yet.", year)
                     continue
+                extended = mark_month(extended, previous, f"{today:%Y-%m}")
+                if year == today.year and stalled(extended):
+                    warn(
+                        f"Year {year}: no ID found above {extended.high} this month; "
+                        "no new document will be collected. Check that the portal "
+                        "still numbers new documents in this sequence."
+                    )
                 logger.info(
                     "Year %d: range %d..%d, done through %d.",
                     year,
